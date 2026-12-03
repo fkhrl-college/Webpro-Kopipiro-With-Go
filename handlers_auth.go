@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -35,6 +36,15 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	page := LoginPage{}
 	if r.Method == http.MethodPost {
+		ip := clientIP(r)
+		if wait := loginLimiter.blocked(ip); wait > 0 {
+			w.Header().Set("Retry-After",
+				strconv.Itoa(int(wait.Seconds())+1))
+			w.WriteHeader(http.StatusTooManyRequests) // 42
+			page.Error = "Too many failed attempts. Please wait a minute and try again."
+			tpl.ExecuteTemplate(w, "login.html", page)
+			return
+		}
 		s, ok, err := authenticate(r.FormValue("username"), r.FormValue("password"))
 		if err != nil {
 			log.Println(err)
@@ -46,6 +56,7 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
+		loginLimiter.fail(ip)
 		page.Error = "Incorrect username or password."
 	}
 	tpl.ExecuteTemplate(w, "login.html", page)

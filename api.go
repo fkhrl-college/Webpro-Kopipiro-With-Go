@@ -39,10 +39,19 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+func validateInput(in StudentJSON) string {
+	return validateStudent(StudentForm{NIM: in.NIM, Name: in.Name, MajorID: in.MajorID})
+}
+
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "Request body is too large.") // 413
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "Invalid JSON: "+err.Error())
 		return false
 	}
@@ -80,6 +89,12 @@ func apiRequireAdmin(next protectedHandler) http.HandlerFunc {
 }
 
 func apiLoginHandler(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if wait := loginLimiter.blocked(ip); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, "Too many failed attempts. Try again later.")
+		return
+	}
 	var in struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -94,9 +109,11 @@ func apiLoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
+		loginLimiter.fail(ip)
 		writeError(w, http.StatusUnauthorized, "Incorrect username or password.")
 		return
 	}
+	loginLimiter.reset(ip)
 	startSession(w, s)
 	writeJSON(w, http.StatusOK, meOf(s))
 }
@@ -179,6 +196,31 @@ func apiListMajors(w http.ResponseWriter, r *http.Request, s Session) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+func apiCreateStudent(w http.ResponseWriter, r *http.Request, s Session) {
+	var in StudentJSON
+	if !readJSON(w, r, &in) {
+		return
+	}
+
+	if msg := validateInput(in); msg != "" {
+		writeError(w, http.StatusUnprocessableEntity, msg)
+		return
+	}
+
+	res, err := db.Exec("INSERT INTO students (nim, name major_id) VALUES (?, ?, ?)", in.NIM, in.Name, in.MajorID)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if mysqlErrNo(err) == 1452 {
+			status = http.StatusUnprocessableEntity
+		}
+		writeError(w, status, saveError(err))
+	}
+	id, _ := res.LastInsertId()
+	created, _ := getStudent(int(id))
+	w.Header().Set("Location", "/api/students/"+strconv.Itoa(int(id)))
+	writeJSON(w, http.StatusCreated, created) // 201 + the new record
+}
+
 func apiUpdateStudent(w http.ResponseWriter, r *http.Request, s Session) {
 	id, ok := pathID(r)
 	if !ok {
@@ -212,4 +254,36 @@ func apiUpdateStudent(w http.ResponseWriter, r *http.Request, s Session) {
 	}
 	updated, _ := getStudent(id)
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func apiDeleteStudent(w http.ResponseWriter, r *http.Request, s Session) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "The id must be a positive number.")
+		return
+	}
+	res, err := db.Exec("DELETE FROM students WHERE id = ?", id)
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "Student not found.")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+	if err != nil {
+		log.Println(err)
+		writeError(w, http.StatusInternalServerError, "Server error.")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "Student not found.")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent) //
+}
+
+type APIPage struct {
+	User Session
+}
+
+func apiDemoHandler(w http.ResponseWriter, r *http.Request, s Session) {
+	tpl.ExecuteTemplate(w, "api.html", APIPage{User: s})
 }
