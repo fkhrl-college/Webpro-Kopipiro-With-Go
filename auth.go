@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"net/http"
 	"sync"
@@ -11,6 +12,7 @@ type Session struct {
 	UserID   int
 	Username string
 	Role     string
+	CSRF     string // secret that every state-changing request must send back
 }
 
 func (s Session) IsAdmin() bool {
@@ -30,8 +32,9 @@ func newToken() string {
 	return hex.EncodeToString(b)
 }
 
-func startSession(w http.ResponseWriter, s Session) {
+func startSession(w http.ResponseWriter, s Session) Session {
 	token := newToken()
+	s.CSRF = newToken()
 	sessionMu.Lock()
 	sessions[token] = s
 	sessionMu.Unlock()
@@ -43,6 +46,7 @@ func startSession(w http.ResponseWriter, s Session) {
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
+	return s
 }
 
 func currentSession(r *http.Request) (Session, bool) {
@@ -70,17 +74,6 @@ func endSession(w http.ResponseWriter, r *http.Request) {
 // middleware
 type protectedHandler func(w http.ResponseWriter, r *http.Request, s Session)
 
-func requireLogin(next protectedHandler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		s, ok := currentSession(r)
-		if !ok {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
-			return
-		}
-		next(w, r, s)
-	}
-}
-
 func requireAdmin(next protectedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s, ok := currentSession(r)
@@ -95,6 +88,36 @@ func requireAdmin(next protectedHandler) http.HandlerFunc {
 			return
 		}
 
+		next(w, r, s)
+	}
+}
+
+func csrfOK(r *http.Request, s Session) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	token := r.Header.Get("X-CSRF-Token")
+	if token == "" {
+		token = r.PostFormValue("csrf")
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.CSRF)) == 1
+}
+
+// requireLogin: not logged in -> redirect to /login. A POST without the
+// right CSRF token is refused.
+func requireLogin(next protectedHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s, ok := currentSession(r)
+		if !ok {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		if !csrfOK(r, s) {
+			http.Error(w, "403 - Invalid or missing CSRF token.",
+				http.StatusForbidden)
+			return
+		}
 		next(w, r, s)
 	}
 }
